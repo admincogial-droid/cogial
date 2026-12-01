@@ -153,9 +153,9 @@ export default function ContentLibrary() {
 
         {/* Filters and Search Bar */}
         <div className="flex flex-wrap gap-3 items-center justify-between">
-          <div className="flex flex-wrap gap-2.5 items-center flex-1 min-w-[280px]">
+          <div className="flex flex-wrap gap-2.5 items-center flex-1 w-full sm:w-auto sm:min-w-[280px]">
             {/* Search */}
-            <div className="relative flex-1 min-w-[200px] max-w-sm">
+            <div className="relative flex-1 min-w-[180px] sm:max-w-sm">
               <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground" />
               <input
                 value={search}
@@ -187,7 +187,7 @@ export default function ContentLibrary() {
           </div>
 
           {/* Status Tabs */}
-          <div className="flex gap-1 p-1 bg-card border border-border rounded-xl shadow-sm">
+          <div className="flex gap-1 p-1 bg-card border border-border rounded-xl shadow-sm overflow-x-auto max-w-full">
             {ALL_STATUSES.map(s => (
               <button
                 key={s.id}

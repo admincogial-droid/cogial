@@ -110,7 +110,7 @@ export default function DashboardHome() {
           </div>
 
           {/* Timeframe Selector */}
-          <div className="flex items-center gap-1.5 p-1 bg-card border border-border rounded-xl self-start sm:self-auto shadow-sm">
+          <div className="flex items-center gap-1 p-1 bg-card border border-border rounded-xl self-start sm:self-auto shadow-sm overflow-x-auto max-w-full">
             {TIMEFRAMES.map(tf => (
               <button
                 key={tf.id}

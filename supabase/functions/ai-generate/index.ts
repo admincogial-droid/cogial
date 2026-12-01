@@ -110,16 +110,24 @@ async function callOpenRouter(opts: AIRequestOptions): Promise<AIResponseData> {
       payload.response_format = { type: 'json_object' };
     }
 
-    return await fetch('https://openrouter.ai/api/v1/chat/completions', {
-      method: 'POST',
-      headers: {
-        'Authorization': `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-        'HTTP-Referer': siteUrl,
-        'X-Title': appName,
-      },
-      body: JSON.stringify(payload),
-    });
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 45000);
+
+    try {
+      return await fetch('https://openrouter.ai/api/v1/chat/completions', {
+        method: 'POST',
+        headers: {
+          'Authorization': `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+          'HTTP-Referer': siteUrl,
+          'X-Title': appName,
+        },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+    } finally {
+      clearTimeout(timeoutId);
+    }
   };
 
   // Retry with exponential backoff
@@ -257,10 +265,71 @@ async function callOpenRouterImage(prompt: string, opts?: { model?: string; aspe
   throw lastError || new Error('Image generation failed on all available models');
 }
 
-function getOptimalModelForTask(taskType: string, explicitModel?: string): string {
-  if (explicitModel) return explicitModel;
-  // Use ultra-low cost, high-speed model (~$0.075/1M tokens)
-  return Deno.env.get('OPENROUTER_MODEL') || 'google/gemini-2.5-flash';
+const LIGHTWEIGHT_TASKS = new Set([
+  'title',
+  'meta',
+  'meta-description',
+  'seo-meta-tags',
+  'paraphraser',
+  'grammar',
+  'grammar-improver',
+  'expand',
+  'sentence-expander',
+  'shorten',
+  'sentence-shortener',
+  'simplify',
+  'tone',
+  'tone-changer',
+  'hashtag-generator',
+  'youtube-tags',
+  'youtube-titles',
+  'cta-generator',
+  'intro',
+  'conclusion',
+  'summarize',
+  'summarizer',
+  'social',
+  'social-repurposer',
+  'linkedin-post',
+  'twitter-thread',
+  'instagram-caption',
+  'facebook-ad',
+  'google-ad',
+  'tweet',
+  'continue',
+  'value-proposition',
+  'product-description',
+]);
+
+const SHORT_TOKEN_TASKS = new Set([
+  'title',
+  'meta',
+  'meta-description',
+  'seo-meta-tags',
+  'hashtag-generator',
+  'youtube-tags',
+  'youtube-titles',
+  'cta-generator',
+  'tweet',
+]);
+
+function getOptimalModelForTask(
+  taskType: string,
+  explicitModel?: string,
+  length?: string
+): { model: string; tier: 'lightweight' | 'standard' } {
+  if (explicitModel) {
+    return { model: explicitModel, tier: LIGHTWEIGHT_TASKS.has(taskType) ? 'lightweight' : 'standard' };
+  }
+
+  const lightModel = Deno.env.get('OPENROUTER_LIGHT_MODEL') || 'google/gemini-2.5-flash-lite';
+  const standardModel = Deno.env.get('OPENROUTER_MODEL') || 'google/gemini-2.5-flash';
+
+  if (LIGHTWEIGHT_TASKS.has(taskType) || length === 'short') {
+    return { model: lightModel, tier: 'lightweight' };
+  }
+
+  return { model: standardModel, tier: 'standard' };
 }
 
 // ─── Main Edge Function Handler ───────────────────────────────────
@@ -456,9 +525,21 @@ serve(async (req) => {
 
       const promptTemplates: Record<string, string> = {
         article: `${baseInstructions}\n\nWrite a comprehensive, publication-ready, SEO-optimized blog article about:\n"${topic}"\n\nInclude: Compelling title, engaging introduction, structured H2/H3 subheadings with actionable takeaways, and a definitive conclusion. Length: ~${wordGuide} words.`,
+        review: `${baseInstructions}\n\nWrite a thorough, balanced product review about:\n"${topic}"\n\nInclude: Overview, key features, pros and cons, who it is best for, and a final verdict. Length: ~${wordGuide} words.`,
+        guide: `${baseInstructions}\n\nWrite a clear, step-by-step how-to guide about:\n"${topic}"\n\nInclude: Prerequisites, numbered actionable steps, pro tips, and common mistakes to avoid. Length: ~${wordGuide} words.`,
+        listicle: `${baseInstructions}\n\nWrite an engaging, well-structured listicle about:\n"${topic}"\n\nInclude: Catchy intro, numbered items with clear explanations and takeaways, and a wrap-up. Length: ~${wordGuide} words.`,
+        newsletter: `${baseInstructions}\n\nWrite an engaging email newsletter about:\n"${topic}"\n\nInclude: Compelling subject line, personal hook, scannable sections, and a clear call to action. Length: ~${wordGuide} words.`,
+        case_study: `${baseInstructions}\n\nWrite a persuasive case study about:\n"${topic}"\n\nStructure: Executive summary, Challenge, Solution, Implementation, and Measurable Results/Takeaways. Length: ~${wordGuide} words.`,
         intro: `${baseInstructions}\n\nWrite an engaging, compelling introduction paragraph for an article about: "${topic}". Hook the reader immediately.`,
         outline: `${baseInstructions}\n\nCreate a comprehensive, structured outline for an article about: "${topic}". Include title ideas, 5-7 core sections with bullet points, and an FAQ section with 5 relevant questions.`,
         rewrite: `${baseInstructions}\n\nRewrite and significantly improve the following content for higher clarity, engagement, and readability while preserving all factual points:\n\n"${topic}"`,
+        expand: `${baseInstructions}\n\nExpand and enrich the following content with deeper explanation, concrete examples, and smoother transitions while keeping the core message intact:\n\n"${topic}"`,
+        shorten: `${baseInstructions}\n\nCondense the following content to be concise, punchy, and direct without losing any key facts or meaning:\n\n"${topic}"`,
+        simplify: `${baseInstructions}\n\nSimplify the following content into plain, accessible, jargon-free language that any reader can grasp quickly:\n\n"${topic}"`,
+        grammar: `${baseInstructions}\n\nFix all grammar, spelling, punctuation, and awkward phrasing in the following text while preserving the author's voice:\n\n"${topic}"`,
+        tone: `${baseInstructions}\n\nAdjust the tone of the following content to be strictly ${tone} while keeping all core information:\n\n"${topic}"`,
+        continue: `${baseInstructions}\n\nContinue writing naturally from where the following text leaves off, maintaining consistent style, tone, and momentum:\n\n"${topic}"`,
+        title: `${baseInstructions}\n\nGenerate 5 compelling, click-worthy, SEO-friendly title options for content about: "${topic}". Return one per line.`,
         conclusion: `${baseInstructions}\n\nWrite a powerful conclusion for an article about: "${topic}". Include a summary of core takeaways and a clear call to action.`,
         faq: `${baseInstructions}\n\nGenerate 8 realistic, high-intent frequently asked questions with thorough, expert answers about: "${topic}". Format as Q: and A: pairs.`,
         meta: `Generate SEO meta tags for an article about: "${topic}".\nProvide: Meta Title (50-60 chars), Meta Description (150-160 chars), 5 focus keywords, and OpenGraph summary.`,
@@ -470,8 +551,11 @@ serve(async (req) => {
       finalPrompt = `${finalPrompt}${brandVoiceContext}`;
     }
 
-    const calculatedTokens = maxTokens ?? ({ short: 900, medium: 2200, long: 4000 }[length as string] || 2500);
-    const chosenModel = getOptimalModelForTask(type, model);
+    const defaultMaxTokens = SHORT_TOKEN_TASKS.has(type)
+      ? 600
+      : ({ short: 900, medium: 2200, long: 4000 }[length as string] || 2200);
+    const calculatedTokens = maxTokens ?? defaultMaxTokens;
+    const { model: chosenModel, tier: modelTier } = getOptimalModelForTask(type, model, length);
 
     // Call OpenRouter
     const aiResult = await callOpenRouter({
@@ -515,6 +599,7 @@ serve(async (req) => {
           raw: aiResult.content,
           output_tokens: aiResult.outputTokens,
           model: aiResult.modelUsed,
+          model_tier: modelTier,
           duration_ms: duration,
           generationId: genRecordId,
         },

@@ -47,10 +47,56 @@ export default async (req: Request) => {
     const body = await req.json();
     const { workspaceId, planSlug, billingCycle = 'monthly', paddleTransactionId } = body;
 
-    if (!workspaceId || !planSlug) {
+    if (!workspaceId || !planSlug || !paddleTransactionId) {
       return new Response(
-        JSON.stringify({ success: false, error: 'workspaceId and planSlug are required' }),
+        JSON.stringify({ success: false, error: 'workspaceId, planSlug, and paddleTransactionId are required' }),
         { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
+    // Verify transaction with Paddle API server-side
+    const paddleApiKey = process.env.PADDLE_API_KEY || '';
+    const paddleEnv = process.env.VITE_PADDLE_ENV || process.env.PADDLE_ENV || 'live';
+    const paddleBaseUrl = paddleEnv === 'sandbox' ? 'https://sandbox-api.paddle.com' : 'https://api.paddle.com';
+
+    if (!paddleApiKey) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Paddle API key not configured on server' }),
+        { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
+    const paddleVerifyRes = await fetch(`${paddleBaseUrl}/transactions/${encodeURIComponent(paddleTransactionId)}`, {
+      headers: { 'Authorization': `Bearer ${paddleApiKey}` },
+    });
+
+    if (!paddleVerifyRes.ok) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Could not verify Paddle transaction' }),
+        { status: 402, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
+    const paddleTxnData = await paddleVerifyRes.json();
+    const txnStatus = paddleTxnData?.data?.status;
+    if (!['completed', 'paid', 'billed'].includes(txnStatus)) {
+      return new Response(
+        JSON.stringify({ success: false, error: `Paddle transaction is not completed (status: ${txnStatus})` }),
+        { status: 402, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
+    // Idempotency check
+    const { data: existingBill } = await supabase
+      .from('billing_history')
+      .select('id, receipt_number')
+      .eq('paddle_transaction_id', paddleTransactionId)
+      .maybeSingle();
+
+    if (existingBill) {
+      return new Response(
+        JSON.stringify({ success: true, activated: true, deduplicated: true, receiptNumber: existingBill.receipt_number }),
+        { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
 
@@ -97,7 +143,7 @@ export default async (req: Request) => {
     const periodEnd = new Date(now.getTime() + periodDays * 24 * 60 * 60 * 1000);
     const price = billingCycle === 'yearly' ? plan.price_yearly : plan.price_monthly;
     const receiptNum = `REC-PL-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
-    const creditsAwarded = plan.monthly_credits || 100;
+    const creditsAwarded = plan.credits_limit || 100;
 
     // 3. Update workspace
     await supabase.from('workspaces').update({ plan: plan.slug, updated_at: now.toISOString() }).eq('id', workspaceId);
@@ -154,9 +200,14 @@ export default async (req: Request) => {
       type: 'subscription',
       amount: creditsAwarded,
       balance_after: newBal,
-      reference_type: 'subscription',
-      reference_id: null,
-      description: `Paddle ${plan.name} (${billingCycle}) subscription upgrade`,
+      operation: `plan_upgrade_${plan.slug}`,
+      metadata: {
+        billing_cycle: billingCycle,
+        plan_name: plan.name,
+        amount: price,
+        receipt_number: receiptNum,
+        paddle_transaction_id: paddleTransactionId,
+      },
       created_at: now.toISOString(),
     });
 

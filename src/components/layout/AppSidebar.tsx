@@ -1,9 +1,9 @@
 import { cn } from '@/lib/utils';
 import { brand } from '@/config/brand';
-import { NavLink, useNavigate } from 'react-router-dom';
+import { NavLink, useNavigate, useLocation } from 'react-router-dom';
 import { useAuth } from '@/context/AuthContext';
 import { useWorkspace } from '@/context/WorkspaceContext';
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import { motion, AnimatePresence } from 'framer-motion';
 import { formatCredits } from '@/lib/utils';
 import {
@@ -105,7 +105,7 @@ function SidebarContent({ onClose }: { onClose?: () => void }) {
           <span className="font-bold text-sm">{brand.name}</span>
         </div>
         {onClose && (
-          <button onClick={onClose} className="text-sidebar-foreground/60 hover:text-sidebar-foreground">
+          <button onClick={onClose} aria-label="Close navigation menu" className="text-sidebar-foreground/60 hover:text-sidebar-foreground p-1 rounded-lg">
             <X size={18} />
           </button>
         )}
@@ -211,12 +211,18 @@ function SidebarContent({ onClose }: { onClose?: () => void }) {
 
 export default function AppSidebar() {
   const [mobileOpen, setMobileOpen] = useState(false);
+  const location = useLocation();
+
+  useEffect(() => {
+    setMobileOpen(false);
+  }, [location.pathname, location.search]);
 
   return (
     <>
       {/* Mobile toggle button */}
       <button
         onClick={() => setMobileOpen(true)}
+        aria-label="Open navigation menu"
         className="fixed top-[11px] left-4 z-40 lg:hidden p-2 rounded-lg bg-card border border-border shadow-sm"
       >
         <Menu size={18} />

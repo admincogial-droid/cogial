@@ -29,8 +29,10 @@ export interface PaddleCheckoutResult {
   newBalance?: number;
 }
 
-// Live client-side token generated directly on Paddle Billing
-const PADDLE_CLIENT_TOKEN = 'live_1df524905f8ad034fbde80a8078';
+const PADDLE_CLIENT_TOKEN =
+  import.meta.env.VITE_PADDLE_CLIENT_TOKEN || 'live_1df524905f8ad034fbde80a8078';
+const PADDLE_ENV: 'sandbox' | 'live' =
+  import.meta.env.VITE_PADDLE_ENV === 'sandbox' ? 'sandbox' : 'live';
 
 declare global {
   interface Window {
@@ -68,12 +70,11 @@ export function initPaddleJs(onPaymentSuccess?: (data: any) => void): boolean {
     try {
       if (!isPaddleInitialized) {
         if (window.Paddle.Environment?.set) {
-          window.Paddle.Environment.set('live');
+          window.Paddle.Environment.set(PADDLE_ENV);
         }
         window.Paddle.Initialize({
           token: PADDLE_CLIENT_TOKEN,
           eventCallback: (event: any) => {
-            console.log('[Paddle Event]', event?.name, event);
             if (event?.name === 'checkout.completed' && onPaymentSuccess) {
               onPaymentSuccess(event.data);
             }
@@ -133,6 +134,11 @@ export async function startPaddleCheckout(params: {
             user_id: userId,
             plan_slug: plan.slug,
             billing_cycle: billingCycle,
+          },
+          settings: {
+            displayMode: 'overlay',
+            theme: document.documentElement.classList.contains('dark') ? 'dark' : 'light',
+            successUrl: `${window.location.origin}/dashboard/billing?checkout=success`,
           },
         });
 
@@ -219,7 +225,8 @@ export async function startPaddleCheckout(params: {
 }
 
 /**
- * Server-backed execution of plan upgrade, atomically updating workspace, profile, subscription, and credits
+ * Server-verified execution of plan upgrade after Paddle checkout completion.
+ * Never mutates credits or subscriptions directly from the browser.
  */
 export async function executeDirectPlanUpgrade(params: {
   plan: Plan;
@@ -228,13 +235,20 @@ export async function executeDirectPlanUpgrade(params: {
   userId: string;
   paddleTransactionId?: string;
 }): Promise<PaddleCheckoutResult> {
-  const { plan, billingCycle, workspaceId, userId, paddleTransactionId } = params;
+  const { plan, billingCycle, workspaceId, paddleTransactionId } = params;
 
-  // 1. Try serverless Netlify function first (runs with service_role credentials to bypass RLS)
+  if (!paddleTransactionId) {
+    return {
+      success: false,
+      message: 'A verified Paddle transaction ID is required to activate a subscription.',
+    };
+  }
+
+  const session = (await supabase.auth.getSession()).data.session;
+  const token = session?.access_token;
+
+  // 1. Try Netlify serverless verification endpoint
   try {
-    const session = (await supabase.auth.getSession()).data.session;
-    const token = session?.access_token;
-
     const res = await fetch('/.netlify/functions/activate-subscription', {
       method: 'POST',
       headers: {
@@ -261,104 +275,34 @@ export async function executeDirectPlanUpgrade(params: {
       }
     }
   } catch (netErr) {
-    console.warn('Netlify activate-subscription error, trying client fallback:', netErr);
+    console.warn('Netlify activate-subscription unavailable, trying Supabase Edge Function:', netErr);
   }
 
-  // 2. Direct client update fallback
-  const now = new Date();
-  const periodDays = billingCycle === 'yearly' ? 365 : 30;
-  const periodEnd = new Date(now.getTime() + periodDays * 24 * 60 * 60 * 1000);
-  const price = billingCycle === 'yearly' ? plan.price_yearly : plan.price_monthly;
-  const receiptNum = `REC-PL-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
-  const txnId = paddleTransactionId || `txn_paddle_${Date.now().toString(36)}`;
-  const creditsAwarded = (plan as any).monthly_credits || plan.credits_limit || 100;
-
-  const client = supabase as any;
-
-  try {
-    // Update workspace plan
-    await client.from('workspaces').update({ plan: plan.slug, updated_at: now.toISOString() }).eq('id', workspaceId);
-
-    // Update profile plan
-    await client.from('profiles').update({ plan: plan.slug, updated_at: now.toISOString() }).eq('id', userId);
-
-    // Update subscription
-    const { data: existingSub } = await client.from('subscriptions').select('id').eq('workspace_id', workspaceId).maybeSingle();
-    const subPayload = {
-      workspace_id: workspaceId,
-      plan_id: plan.id,
-      status: 'active',
-      credits_limit: creditsAwarded,
-      credits_used: 0,
-      current_period_start: now.toISOString(),
-      current_period_end: periodEnd.toISOString(),
-      cancel_at_period_end: false,
-      updated_at: now.toISOString(),
-    };
-
-    if (existingSub) {
-      await client.from('subscriptions').update(subPayload).eq('workspace_id', workspaceId);
-    } else {
-      await client.from('subscriptions').insert(subPayload);
-    }
-
-    // Attempt credit update
-    const { data: cb } = await client.from('credit_balances').select('balance').eq('workspace_id', workspaceId).maybeSingle();
-    const currentBal = cb?.balance ?? 0;
-    const newBal = currentBal + creditsAwarded;
-
-    await client.from('credit_balances').upsert({
-      workspace_id: workspaceId,
-      balance: newBal,
-      monthly_limit: creditsAwarded,
-      updated_at: now.toISOString(),
-    });
-
-    // Save invoice receipt
-    const receiptItem: BillingHistoryItem = {
-      id: `rec_${Date.now()}`,
-      receiptNumber: receiptNum,
-      planName: plan.name,
+  // 2. Fallback to Supabase Edge Function transaction verification
+  const { data: edgeData, error: edgeErr } = await supabase.functions.invoke('paddle-checkout', {
+    body: {
+      action: 'verify_transaction',
+      planId: plan.id,
       planSlug: plan.slug,
+      workspaceId,
       billingCycle,
-      amount: price,
-      currency: 'USD',
-      status: 'paid',
-      billingPeriodStart: now.toISOString(),
-      billingPeriodEnd: periodEnd.toISOString(),
-      createdAt: now.toISOString(),
-      paymentMethod: 'Paddle Billing (Live)',
-      paddleTransactionId: txnId,
-      creditsAwarded,
-    };
+      paddleTransactionId,
+    },
+  });
 
-    const { data: currentSettings } = await client
-      .from('settings')
-      .select('value')
-      .eq('workspace_id', workspaceId)
-      .eq('key', 'billing_history')
-      .maybeSingle();
-
-    const historyList = Array.isArray(currentSettings?.value) ? currentSettings.value : [];
-    await client.from('settings').upsert({
-      workspace_id: workspaceId,
-      key: 'billing_history',
-      value: [receiptItem, ...historyList],
-      updated_at: now.toISOString(),
-    });
-
-    return {
-      success: true,
-      activated: true,
-      newBalance: newBal,
-      receiptNumber: receiptNum,
-    };
-  } catch (err: any) {
+  if (edgeErr || !edgeData?.success) {
     return {
       success: false,
-      message: err.message || 'Upgrade update failed',
+      message: edgeData?.error?.message || edgeErr?.message || 'Payment verification pending. Credits will be applied once Paddle webhook confirms.',
     };
   }
+
+  return {
+    success: true,
+    activated: true,
+    newBalance: edgeData.newBalance,
+    receiptNumber: edgeData.receiptNumber,
+  };
 }
 
 /**

@@ -2,7 +2,7 @@ import { type ReactNode } from 'react';
 import AppSidebar from './AppSidebar';
 import TopBar from './TopBar';
 import { useWorkspace } from '@/context/WorkspaceContext';
-import { Plus, Folder } from 'lucide-react';
+import { Folder } from 'lucide-react';
 
 export default function DashboardLayout({ children }: { children: ReactNode }) {
   const { workspace, loading } = useWorkspace();
@@ -12,7 +12,7 @@ export default function DashboardLayout({ children }: { children: ReactNode }) {
       <AppSidebar />
       <div className="flex-1 flex flex-col min-w-0 overflow-hidden">
         <TopBar />
-        <main className="flex-1 overflow-y-auto p-4 md:p-6 lg:p-8 relative">
+        <main className="flex-1 overflow-y-auto overflow-x-hidden p-3 sm:p-4 md:p-6 lg:p-8 relative">
           {loading ? (
              <div className="flex items-center justify-center h-full">
                <div className="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>

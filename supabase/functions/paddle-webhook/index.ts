@@ -3,8 +3,42 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type',
+  'Access-Control-Allow-Headers': 'authorization, x-client-info, apikey, content-type, paddle-signature',
 };
+
+async function verifyPaddleSignature(rawBody: string, signatureHeader: string | null, secret: string): Promise<boolean> {
+  if (!signatureHeader || !secret) return false;
+  const parts = Object.fromEntries(
+    signatureHeader.split(';').map((part) => {
+      const [k, v] = part.split('=');
+      return [k?.trim(), v?.trim()];
+    })
+  );
+  const ts = parts.ts;
+  const h1 = parts.h1;
+  if (!ts || !h1) return false;
+
+  const encoder = new TextEncoder();
+  const key = await crypto.subtle.importKey(
+    'raw',
+    encoder.encode(secret),
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+  const signedPayload = `${ts}:${rawBody}`;
+  const signatureBuffer = await crypto.subtle.sign('HMAC', key, encoder.encode(signedPayload));
+  const computedHex = Array.from(new Uint8Array(signatureBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
+
+  if (computedHex.length !== h1.length) return false;
+  let diff = 0;
+  for (let i = 0; i < computedHex.length; i++) {
+    diff |= computedHex.charCodeAt(i) ^ h1.charCodeAt(i);
+  }
+  return diff === 0;
+}
 
 serve(async (req) => {
   if (req.method === 'OPTIONS') {
@@ -13,13 +47,27 @@ serve(async (req) => {
 
   const supabaseUrl = Deno.env.get('SUPABASE_URL') ?? '';
   const supabaseServiceKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
+  const webhookSecret = Deno.env.get('PADDLE_WEBHOOK_SECRET') ?? '';
 
   const supabase = createClient(supabaseUrl, supabaseServiceKey, {
     auth: { persistSession: false },
   });
 
   try {
-    const body = await req.json();
+    const rawBody = await req.text();
+
+    if (webhookSecret) {
+      const sigHeader = req.headers.get('paddle-signature') || req.headers.get('Paddle-Signature');
+      const isValid = await verifyPaddleSignature(rawBody, sigHeader, webhookSecret);
+      if (!isValid) {
+        return new Response(JSON.stringify({ error: 'Invalid Paddle webhook signature' }), {
+          status: 401,
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+    }
+
+    const body = JSON.parse(rawBody);
     const eventType = body.event_type;
     const data = body.data;
 
@@ -33,6 +81,21 @@ serve(async (req) => {
       const txnId = data.id;
 
       if (workspaceId && planSlug) {
+        // Idempotency check: skip if transaction already processed
+        if (txnId) {
+          const { data: existingBill } = await supabase
+            .from('billing_history')
+            .select('id')
+            .eq('paddle_transaction_id', txnId)
+            .maybeSingle();
+
+          if (existingBill) {
+            return new Response(JSON.stringify({ received: true, deduplicated: true }), {
+              headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+            });
+          }
+        }
+
         // Fetch plan
         const { data: plan } = await supabase.from('plans').select('*').eq('slug', planSlug).single();
         if (plan) {
@@ -40,16 +103,18 @@ serve(async (req) => {
           const periodDays = billingCycle === 'yearly' ? 365 : 30;
           const periodEnd = new Date(now.getTime() + periodDays * 24 * 60 * 60 * 1000);
           const receiptNum = `REC-${Date.now().toString(36).toUpperCase()}-${Math.floor(1000 + Math.random() * 9000)}`;
+          const creditsAwarded = plan.credits_limit ?? 100;
 
           // 1. Update workspace
-          await supabase.from('workspaces').update({ plan: plan.slug }).eq('id', workspaceId);
+          await supabase.from('workspaces').update({ plan: plan.slug, updated_at: now.toISOString() }).eq('id', workspaceId);
 
           // 2. Update subscription
           await supabase.from('subscriptions').upsert({
             workspace_id: workspaceId,
             plan_id: plan.id,
             status: 'active',
-            credits_limit: plan.credits_limit,
+            credits_limit: creditsAwarded,
+            credits_used: 0,
             current_period_start: now.toISOString(),
             current_period_end: periodEnd.toISOString(),
             cancel_at_period_end: false,
@@ -57,28 +122,30 @@ serve(async (req) => {
           }, { onConflict: 'workspace_id' });
 
           // 3. Update credit balance
-          const { data: cb } = await supabase.from('credit_balances').select('balance').eq('workspace_id', workspaceId).single();
+          const { data: cb } = await supabase.from('credit_balances').select('balance').eq('workspace_id', workspaceId).maybeSingle();
           const currentBal = cb?.balance ?? 0;
-          const newBal = currentBal + plan.credits_limit;
+          const newBal = currentBal + creditsAwarded;
 
           await supabase.from('credit_balances').upsert({
             workspace_id: workspaceId,
             balance: newBal,
-            monthly_limit: plan.credits_limit,
+            monthly_limit: creditsAwarded,
             updated_at: now.toISOString(),
           });
 
           // 4. Log transaction
           await supabase.from('credit_transactions').insert({
             workspace_id: workspaceId,
+            user_id: customData.user_id || null,
             type: 'subscription',
-            amount: plan.credits_limit,
+            amount: creditsAwarded,
             balance_after: newBal,
             operation: `paddle_webhook_${plan.slug}`,
             metadata: {
               paddle_transaction_id: txnId,
               billing_cycle: billingCycle,
               receipt_number: receiptNum,
+              plan_name: plan.name,
             },
           });
 
@@ -86,6 +153,7 @@ serve(async (req) => {
           const receiptRecord = {
             id: crypto.randomUUID(),
             workspace_id: workspaceId,
+            user_id: customData.user_id || null,
             paddle_transaction_id: txnId,
             plan_name: plan.name,
             plan_slug: plan.slug,
@@ -97,22 +165,11 @@ serve(async (req) => {
             billing_period_end: periodEnd.toISOString(),
             receipt_number: receiptNum,
             payment_method: 'Paddle Billing',
-            credits_awarded: plan.credits_limit,
+            credits_awarded: creditsAwarded,
             created_at: now.toISOString(),
           };
 
-          const { error: bhErr } = await supabase.from('billing_history').insert(receiptRecord);
-          if (bhErr) {
-            const { data: prevSettings } = await supabase.from('settings').select('value').eq('workspace_id', workspaceId).eq('key', 'billing_history').single();
-            const historyList = Array.isArray(prevSettings?.value) ? prevSettings.value : [];
-            historyList.unshift(receiptRecord);
-            await supabase.from('settings').upsert({
-              workspace_id: workspaceId,
-              key: 'billing_history',
-              value: historyList,
-              updated_at: now.toISOString(),
-            }, { onConflict: 'workspace_id,key' });
-          }
+          await supabase.from('billing_history').insert(receiptRecord);
         }
       }
     } else if (eventType === 'subscription.canceled') {
@@ -121,6 +178,15 @@ serve(async (req) => {
         await supabase.from('subscriptions').update({
           cancel_at_period_end: true,
           status: 'canceled',
+          updated_at: new Date().toISOString(),
+        }).eq('workspace_id', workspaceId);
+      }
+    } else if (eventType === 'subscription.past_due') {
+      const workspaceId = data.custom_data?.workspace_id;
+      if (workspaceId) {
+        await supabase.from('subscriptions').update({
+          status: 'past_due',
+          updated_at: new Date().toISOString(),
         }).eq('workspace_id', workspaceId);
       }
     }

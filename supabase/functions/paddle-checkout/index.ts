@@ -7,7 +7,8 @@ const corsHeaders = {
   'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
 };
 
-const PADDLE_API_URL = 'https://api.paddle.com';
+const paddleEnv = Deno.env.get('PADDLE_ENV') || 'live';
+const PADDLE_API_URL = paddleEnv === 'sandbox' ? 'https://sandbox-api.paddle.com' : 'https://api.paddle.com';
 
 serve(async (req) => {
   if (req.method === 'OPTIONS') {
@@ -42,11 +43,11 @@ serve(async (req) => {
     }
 
     const body = await req.json();
-    const { planId, priceId, workspaceId, billingCycle = 'monthly', simulate = false } = body;
+    const { action, planId, priceId, workspaceId, billingCycle = 'monthly', paddleTransactionId, planSlug } = body;
 
-    if (!workspaceId || (!priceId && !planId)) {
+    if (!workspaceId) {
       return new Response(
-        JSON.stringify({ success: false, error: { message: 'workspaceId and planId/priceId are required' } }),
+        JSON.stringify({ success: false, error: { message: 'workspaceId is required' } }),
         { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
@@ -66,6 +67,78 @@ serve(async (req) => {
       );
     }
 
+    // Action: Verify a completed Paddle.js overlay transaction server-side
+    if (action === 'verify_transaction') {
+      if (!paddleTransactionId || (!planId && !planSlug)) {
+        return new Response(
+          JSON.stringify({ success: false, error: { message: 'paddleTransactionId and planId/planSlug are required' } }),
+          { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
+      if (!paddleApiKey) {
+        return new Response(
+          JSON.stringify({ success: false, error: { message: 'Paddle API key not configured' } }),
+          { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
+      const verifyRes = await fetch(`${PADDLE_API_URL}/transactions/${encodeURIComponent(paddleTransactionId)}`, {
+        headers: { 'Authorization': `Bearer ${paddleApiKey}` },
+      });
+
+      if (!verifyRes.ok) {
+        return new Response(
+          JSON.stringify({ success: false, error: { message: 'Could not verify transaction with Paddle' } }),
+          { status: 402, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
+      const txnData = await verifyRes.json();
+      const txnStatus = txnData?.data?.status;
+      if (!['completed', 'paid', 'billed'].includes(txnStatus)) {
+        return new Response(
+          JSON.stringify({ success: false, error: { message: `Transaction status is ${txnStatus}, not completed` } }),
+          { status: 402, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
+      // Idempotency check
+      const { data: existingBill } = await supabase
+        .from('billing_history')
+        .select('id, receipt_number')
+        .eq('paddle_transaction_id', paddleTransactionId)
+        .maybeSingle();
+
+      if (existingBill) {
+        return new Response(
+          JSON.stringify({ success: true, activated: true, deduplicated: true, receiptNumber: existingBill.receipt_number }),
+          { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
+      const planQuery = planId
+        ? supabase.from('plans').select('*').eq('id', planId).single()
+        : supabase.from('plans').select('*').eq('slug', planSlug).single();
+      const { data: verifiedPlan } = await planQuery;
+
+      if (!verifiedPlan) {
+        return new Response(
+          JSON.stringify({ success: false, error: { message: 'Plan not found' } }),
+          { status: 404, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+        );
+      }
+
+      return await completeUpgrade(supabase, workspaceId, user.id, verifiedPlan, billingCycle, paddleTransactionId);
+    }
+
+    if (!priceId && !planId) {
+      return new Response(
+        JSON.stringify({ success: false, error: { message: 'planId or priceId is required' } }),
+        { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
     // Retrieve plan details from DB
     const { data: plan } = await supabase
       .from('plans')
@@ -78,11 +151,6 @@ serve(async (req) => {
         JSON.stringify({ success: false, error: { message: 'Plan not found' } }),
         { status: 404, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
-    }
-
-    // If simulation/instant test activation is requested or if priceId is not given
-    if (simulate) {
-      return await completeUpgrade(supabase, workspaceId, user.id, plan, billingCycle, 'SIM-TXN-' + Date.now());
     }
 
     // Call Paddle API to create transaction

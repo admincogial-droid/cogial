@@ -322,14 +322,15 @@ export default function AIWriter() {
               {copied ? 'Copied' : 'Copy'}
             </button>
 
-            <div className="relative group">
+            <div className="relative group" tabIndex={0}>
               <button
+                type="button"
                 disabled={!body}
                 className="h-8 px-2.5 rounded-lg border border-border text-xs font-medium hover:bg-accent flex items-center gap-1 disabled:opacity-40 transition-colors"
               >
                 <Download size={13} /> Export <ChevronDown size={11} />
               </button>
-              <div className="absolute right-0 top-full mt-1 hidden group-hover:flex flex-col bg-popover border border-border rounded-lg shadow-lg py-1 w-32 z-30">
+              <div className="absolute right-0 top-full mt-1 hidden group-hover:flex group-focus-within:flex flex-col bg-popover border border-border rounded-lg shadow-lg py-1 w-32 z-30">
                 <button onClick={() => exportText('markdown')} className="px-3 py-1.5 text-xs text-left hover:bg-accent">Markdown (.md)</button>
                 <button onClick={() => exportText('txt')} className="px-3 py-1.5 text-xs text-left hover:bg-accent">Plain Text (.txt)</button>
                 <button onClick={() => exportText('html')} className="px-3 py-1.5 text-xs text-left hover:bg-accent">HTML (.html)</button>
@@ -359,9 +360,9 @@ export default function AIWriter() {
         </div>
 
         {/* Studio Workspace Layout */}
-        <div className="grid lg:grid-cols-[360px_1fr] gap-6 items-start">
+        <div className="grid grid-cols-1 lg:grid-cols-[360px_1fr] gap-5 lg:gap-6 items-start">
           {/* Left Configuration Sidebar */}
-          <div className="bg-card border border-border rounded-xl p-5 shadow-sm space-y-4 max-h-[85vh] overflow-y-auto">
+          <div className="bg-card border border-border rounded-xl p-4 sm:p-5 shadow-sm space-y-4 lg:max-h-[85vh] lg:overflow-y-auto">
             <div>
               <label className="block text-xs font-semibold mb-1.5">Content Type</label>
               <select
@@ -388,7 +389,7 @@ export default function AIWriter() {
               />
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-semibold mb-1">Primary Keyword</label>
                 <input
@@ -409,7 +410,7 @@ export default function AIWriter() {
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-semibold mb-1">Tone</label>
                 <select
@@ -432,7 +433,7 @@ export default function AIWriter() {
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div>
                 <label className="block text-xs font-semibold mb-1">Desired Length</label>
                 <select

@@ -27,10 +27,22 @@ serve(async (req) => {
       return new Response(JSON.stringify({ success: false, error: 'Unauthorized' }), { status: 401, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
     }
 
-    const { action, workspaceId, keyword, keywords, domain } = await req.json();
+    const { action, workspaceId, keyword, keywords, domain, competitorContent } = await req.json();
 
     if (!workspaceId) {
       return new Response(JSON.stringify({ success: false, error: 'Workspace ID required' }), { status: 400, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
+    }
+
+    // Verify workspace membership
+    const { data: member } = await supabase
+      .from('workspace_members')
+      .select('id')
+      .eq('workspace_id', workspaceId)
+      .eq('user_id', user.id)
+      .maybeSingle();
+
+    if (!member) {
+      return new Response(JSON.stringify({ success: false, error: 'Forbidden: Not a workspace member' }), { status: 403, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
     }
 
     const apiKey = Deno.env.get('OPENROUTER_API_KEY');
@@ -38,15 +50,74 @@ serve(async (req) => {
       return new Response(JSON.stringify({ success: false, error: 'AI provider not configured' }), { status: 500, headers: { ...corsHeaders, 'Content-Type': 'application/json' } });
     }
 
-    const model = Deno.env.get('OPENROUTER_MODEL') || 'google/gemini-2.5-flash';
+    // Consume 1 credit atomically before AI call
+    const { data: deductRes, error: deductErr } = await supabase.rpc('consume_ai_credits', {
+      p_workspace_id: workspaceId,
+      p_user_id: user.id,
+      p_amount: 1,
+      p_operation: action || 'seo_tool',
+      p_reference_id: null,
+    });
 
-    if (action === 'keyword_research') {
-      const prompt = `You are a search intelligence engine. Analyze the target keyword: "${keyword}".
+    if (deductErr || !deductRes?.success) {
+      return new Response(
+        JSON.stringify({ success: false, error: 'Insufficient AI credits for SEO analysis.' }),
+        { status: 402, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
+    }
+
+    // Use lightweight model for fast structured SEO extraction, with standard fallback
+    const lightModel = Deno.env.get('OPENROUTER_LIGHT_MODEL') || 'google/gemini-2.5-flash-lite';
+    const standardModel = Deno.env.get('OPENROUTER_MODEL') || 'google/gemini-2.5-flash';
+
+    const callSeoOpenRouter = async (prompt: string, preferStandard = false): Promise<Record<string, unknown>> => {
+      const models = preferStandard ? [standardModel, lightModel] : [lightModel, standardModel];
+      let lastErr: Error | null = null;
+      for (const m of models) {
+        const controller = new AbortController();
+        const tid = setTimeout(() => controller.abort(), 35000);
+        try {
+          const aiRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
+            method: 'POST',
+            headers: {
+              'Authorization': `Bearer ${apiKey}`,
+              'Content-Type': 'application/json',
+              'HTTP-Referer': Deno.env.get('OPENROUTER_SITE_URL') || 'https://pressline.ai',
+              'X-Title': 'PressLine SEO',
+            },
+            body: JSON.stringify({
+              model: m,
+              messages: [{ role: 'user', content: prompt }],
+              response_format: { type: 'json_object' },
+              max_tokens: 1500,
+              temperature: 0.4,
+            }),
+            signal: controller.signal,
+          });
+          if (aiRes.ok) {
+            const data = await aiRes.json();
+            const raw = data.choices?.[0]?.message?.content || '{}';
+            const cleaned = raw.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/, '').trim();
+            return JSON.parse(cleaned);
+          }
+          lastErr = new Error(`OpenRouter status ${aiRes.status}`);
+        } catch (e) {
+          lastErr = e as Error;
+        } finally {
+          clearTimeout(tid);
+        }
+      }
+      throw lastErr || new Error('SEO AI request failed');
+    };
+
+    try {
+      if (action === 'keyword_research') {
+        const prompt = `You are a search intelligence engine. Analyze the target keyword: "${keyword}".
 Output ONLY valid JSON without markdown wrapping:
 {
   "keyword": "${keyword}",
   "intent": "informational" | "commercial" | "transactional" | "navigational",
-  "difficulty": number (1-100 estimate),
+  "difficulty": number (1-100 AI estimate),
   "volume_range": "Low (<1K)" | "Medium (1K-10K)" | "High (10K-100K)" | "Very High (100K+)",
   "cpc_estimate": number (approximate dollars, e.g. 1.25),
   "is_ai_estimate": true,
@@ -55,45 +126,26 @@ Output ONLY valid JSON without markdown wrapping:
   "suggested_title": "string"
 }`;
 
-      const aiRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          'HTTP-Referer': 'https://pressline.ai',
-          'X-Title': 'PressLine SEO',
-        },
-        body: JSON.stringify({
-          model,
-          messages: [{ role: 'user', content: prompt }],
-          response_format: { type: 'json_object' },
-        }),
-      });
+        const parsed = await callSeoOpenRouter(prompt, false);
 
-      if (!aiRes.ok) throw new Error(`OpenRouter error: ${aiRes.status}`);
-      const data = await aiRes.json();
-      const raw = data.choices?.[0]?.message?.content || '{}';
-      const parsed = JSON.parse(raw.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/, '').trim());
+        const { data: savedKw } = await supabase.from('keywords').insert({
+          workspace_id: workspaceId,
+          user_id: user.id,
+          keyword: (parsed.keyword as string) || keyword,
+          intent: (parsed.intent as string) || 'informational',
+          difficulty: Number(parsed.difficulty) || 30,
+          volume: 0,
+          cpc: Number(parsed.cpc_estimate) || 0,
+        }).select().single();
 
-      // Save to keywords table
-      const { data: savedKw } = await supabase.from('keywords').insert({
-        workspace_id: workspaceId,
-        user_id: user.id,
-        keyword: parsed.keyword || keyword,
-        intent: parsed.intent || 'informational',
-        difficulty: parsed.difficulty || 30,
-        volume: parsed.difficulty ? parsed.difficulty * 45 : 1200,
-        cpc: parsed.cpc_estimate || 1.2,
-      }).select().single();
+        return new Response(JSON.stringify({ success: true, data: { ...(savedKw || {}), ...parsed, is_ai_estimate: true } }), {
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
 
-      return new Response(JSON.stringify({ success: true, data: savedKw || parsed }), {
-        headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-      });
-    }
-
-    if (action === 'keyword_clustering') {
-      const kwList = Array.isArray(keywords) ? keywords.join(', ') : String(keywords);
-      const prompt = `You are an SEO topic cluster architect. Group the following keywords into high-impact topical clusters:
+      if (action === 'keyword_clustering') {
+        const kwList = Array.isArray(keywords) ? keywords.join(', ') : String(keywords);
+        const prompt = `You are an SEO topic cluster architect. Group the following keywords into high-impact topical clusters:
 ${kwList}
 
 Output ONLY valid JSON without markdown wrapping:
@@ -110,35 +162,56 @@ Output ONLY valid JSON without markdown wrapping:
   ]
 }`;
 
-      const aiRes = await fetch('https://openrouter.ai/api/v1/chat/completions', {
-        method: 'POST',
-        headers: {
-          'Authorization': `Bearer ${apiKey}`,
-          'Content-Type': 'application/json',
-          'HTTP-Referer': 'https://pressline.ai',
-          'X-Title': 'PressLine SEO',
-        },
-        body: JSON.stringify({
-          model,
-          messages: [{ role: 'user', content: prompt }],
-          response_format: { type: 'json_object' },
-        }),
+        const parsed = await callSeoOpenRouter(prompt, false);
+
+        return new Response(JSON.stringify({ success: true, data: parsed }), {
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      if (action === 'competitor_analysis') {
+        const prompt = `Analyze the competitor "${domain || 'competitor'}" based ONLY on the provided content/context (do not fabricate live crawl metrics):
+${String(competitorContent || '').slice(0, 4000)}
+
+Output ONLY valid JSON:
+{
+  "domain": "${domain || ''}",
+  "content_structure": "string",
+  "core_topics": ["topic 1", "topic 2"],
+  "target_keywords": ["kw1", "kw2"],
+  "tone_and_style": "string",
+  "content_gaps": ["gap 1", "gap 2"],
+  "opportunities": ["opportunity 1", "opportunity 2"]
+}`;
+        const parsed = await callSeoOpenRouter(prompt, true);
+        return new Response(JSON.stringify({ success: true, data: parsed }), {
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' },
+        });
+      }
+
+      // Refund unused credit on unknown action
+      await supabase.rpc('refund_ai_credits', {
+        p_workspace_id: workspaceId,
+        p_user_id: user.id,
+        p_amount: 1,
+        p_operation: 'unknown_seo_action_refund',
+        p_reference_id: null,
       });
 
-      if (!aiRes.ok) throw new Error(`OpenRouter error: ${aiRes.status}`);
-      const data = await aiRes.json();
-      const raw = data.choices?.[0]?.message?.content || '{}';
-      const parsed = JSON.parse(raw.replace(/^```json\s*/i, '').replace(/^```\s*/i, '').replace(/\s*```$/, '').trim());
-
-      return new Response(JSON.stringify({ success: true, data: parsed }), {
+      return new Response(JSON.stringify({ success: false, error: 'Unknown action' }), {
+        status: 400,
         headers: { ...corsHeaders, 'Content-Type': 'application/json' },
       });
+    } catch (aiErr) {
+      await supabase.rpc('refund_ai_credits', {
+        p_workspace_id: workspaceId,
+        p_user_id: user.id,
+        p_amount: 1,
+        p_operation: 'failed_seo_refund',
+        p_reference_id: null,
+      });
+      throw aiErr;
     }
-
-    return new Response(JSON.stringify({ success: false, error: 'Unknown action' }), {
-      status: 400,
-      headers: { ...corsHeaders, 'Content-Type': 'application/json' },
-    });
   } catch (err: unknown) {
     return new Response(JSON.stringify({ success: false, error: (err as Error).message }), {
       status: 500,

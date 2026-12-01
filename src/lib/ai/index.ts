@@ -26,6 +26,7 @@ export interface GenerateResult<T = any> {
   raw: string;
   outputTokens: number;
   model: string;
+  modelTier?: 'lightweight' | 'standard';
   durationMs: number;
   generationId?: string;
 }
@@ -46,6 +47,9 @@ export class AIServiceError extends Error {
 export async function generateAI<T = any>(options: GenerateOptions): Promise<GenerateResult<T>> {
   if (!options.workspaceId) {
     throw new AIServiceError('Workspace ID is required for AI generation', 'missing_workspace');
+  }
+  if (options.signal?.aborted) {
+    throw new AIServiceError('Request cancelled', 'aborted');
   }
 
   try {
@@ -70,6 +74,10 @@ export async function generateAI<T = any>(options: GenerateOptions): Promise<Gen
       },
     });
 
+    if (options.signal?.aborted) {
+      throw new AIServiceError('Request cancelled', 'aborted');
+    }
+
     if (error) {
       throw new AIServiceError(error.message || 'AI request failed', 'edge_function_error');
     }
@@ -90,6 +98,7 @@ export async function generateAI<T = any>(options: GenerateOptions): Promise<Gen
       raw: cleanedRaw,
       outputTokens: data.data.output_tokens || 0,
       model: data.data.model || 'openrouter',
+      modelTier: data.data.model_tier,
       durationMs: data.data.duration_ms || 0,
       generationId: data.data.generationId,
     };

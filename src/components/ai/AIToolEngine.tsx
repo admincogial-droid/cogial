@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { useForm } from 'react-hook-form';
 import { AIToolConfig } from '@/config/ai-tools';
 import { supabase } from '@/lib/supabase';
+import { generateAI } from '@/lib/ai';
 import { useWorkspace } from '@/context/WorkspaceContext';
 import { toast } from 'sonner';
 import { Loader2, Sparkles, Copy, Save, Download, RotateCcw, Check } from 'lucide-react';
@@ -11,7 +12,15 @@ export function AIToolEngine({ tool }: { tool: AIToolConfig }) {
   const { workspace, credits, refreshWorkspace } = useWorkspace();
   const [isGenerating, setIsGenerating] = useState(false);
   const [result, setResult] = useState<Record<string, unknown> | null>(null);
+  const [modelMeta, setModelMeta] = useState<{ model?: string; tier?: string } | null>(null);
   const [copied, setCopied] = useState(false);
+  const abortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const { register, handleSubmit } = useForm();
 
@@ -19,30 +28,37 @@ export function AIToolEngine({ tool }: { tool: AIToolConfig }) {
     if (!workspace) return toast.error('No active workspace');
     if (credits < tool.creditCost) return toast.error(`Insufficient credits. Need ${tool.creditCost}, have ${credits}.`);
 
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+
     setIsGenerating(true);
     setResult(null);
+    setModelMeta(null);
 
     try {
-      const { data: resData, error } = await supabase.functions.invoke('ai-generate', {
-        body: {
-          type: tool.id,
-          workspaceId: workspace.id,
-          systemPrompt: tool.systemPrompt,
-          userPrompt: `Generate output for the following tool: "${tool.name}".\nInputs:\n${Object.entries(data).map(([k, v]) => `${k}: ${v}`).join('\n')}`,
-          creditCost: tool.creditCost,
-          responseFormatJson: true,
-        }
+      const res = await generateAI<Record<string, unknown>>({
+        type: tool.id,
+        workspaceId: workspace.id,
+        systemPrompt: tool.systemPrompt,
+        userPrompt: `Generate output for the following tool: "${tool.name}".\nInputs:\n${Object.entries(data).map(([k, v]) => `${k}: ${v}`).join('\n')}`,
+        creditCost: tool.creditCost,
+        responseFormatJson: true,
+        inputs: data,
+        signal: controller.signal,
       });
 
-      if (error || !resData?.success) {
-        throw new Error(resData?.error?.message || error?.message || 'Generation failed');
-      }
-
-      setResult(cleanAiOutput(resData.data.content));
+      const contentObj = typeof res.content === 'object' && res.content !== null
+        ? res.content
+        : { result: res.content };
+      setResult(cleanAiOutput(contentObj));
+      setModelMeta({ model: res.model, tier: res.modelTier });
       toast.success('Generation complete!');
       await refreshWorkspace();
     } catch (error: unknown) {
-      toast.error((error as Error).message || 'Something went wrong');
+      if ((error as { code?: string })?.code !== 'aborted') {
+        toast.error((error as Error).message || 'Something went wrong');
+      }
     } finally {
       setIsGenerating(false);
     }
@@ -97,7 +113,7 @@ export function AIToolEngine({ tool }: { tool: AIToolConfig }) {
       type: tool.category,
       status: 'draft',
       body: text,
-      featured_image: typeof imageVal === 'string' ? imageVal : null,
+      featured_image_url: typeof imageVal === 'string' ? imageVal : null,
       word_count: text.split(/\s+/).filter(Boolean).length,
     });
     if (error) toast.error('Failed to save');
@@ -174,10 +190,17 @@ export function AIToolEngine({ tool }: { tool: AIToolConfig }) {
 
       {/* Right Result Section */}
       <div className="w-full lg:w-2/3 flex flex-col bg-card border border-border rounded-xl shadow-sm overflow-hidden">
-        <div className="flex items-center justify-between p-4 border-b border-border bg-muted/30">
-          <h3 className="font-semibold text-sm">Result</h3>
+        <div className="flex flex-wrap items-center justify-between gap-2 p-4 border-b border-border bg-muted/30">
+          <div className="flex items-center gap-2">
+            <h3 className="font-semibold text-sm">Result</h3>
+            {modelMeta?.tier && (
+              <span className="text-[10px] font-medium px-2 py-0.5 rounded-full bg-primary/10 text-primary">
+                {modelMeta.tier === 'lightweight' ? 'Fast Lite Model' : 'Standard Model'}
+              </span>
+            )}
+          </div>
           {result && (
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
               <button onClick={copyToClipboard}
                 className="flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-lg border border-border hover:bg-accent text-muted-foreground hover:text-foreground transition-colors">
                 {copied ? <Check size={13} className="text-green-500" /> : <Copy size={13} />}

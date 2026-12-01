@@ -316,14 +316,14 @@ export default function BulkGenerator() {
             {rows.map((row, i) => (
               <div
                 key={row.id}
-                className="grid grid-cols-1 sm:grid-cols-[1fr_180px_120px_100px_40px] gap-2 items-center p-2 rounded-lg border border-border/80 bg-background text-xs"
+                className="grid grid-cols-1 sm:grid-cols-[1fr_180px_120px_100px_40px] gap-2 items-center p-2.5 sm:p-2 rounded-lg border border-border/80 bg-background text-xs"
               >
                 <input
                   value={row.topic}
                   disabled={running}
                   onChange={e => updateRow(row.id, 'topic', e.target.value)}
                   placeholder={`Topic ${i + 1} (e.g. Best Mechanical Keyboards for Coders)`}
-                  className="h-8 px-2.5 rounded border border-input bg-background focus:ring-1 focus:ring-ring outline-none"
+                  className="w-full min-w-0 h-8 px-2.5 rounded border border-input bg-background focus:ring-1 focus:ring-ring outline-none"
                 />
 
                 <input
@@ -331,48 +331,51 @@ export default function BulkGenerator() {
                   disabled={running}
                   onChange={e => updateRow(row.id, 'keyword', e.target.value)}
                   placeholder="Focus keyword (optional)"
-                  className="h-8 px-2.5 rounded border border-input bg-background focus:ring-1 focus:ring-ring outline-none"
+                  className="w-full min-w-0 h-8 px-2.5 rounded border border-input bg-background focus:ring-1 focus:ring-ring outline-none"
                 />
 
                 <select
                   value={row.tone}
                   disabled={running}
                   onChange={e => updateRow(row.id, 'tone', e.target.value)}
-                  className="h-8 px-2 rounded border border-input bg-background outline-none capitalize"
+                  className="w-full min-w-0 h-8 px-2 rounded border border-input bg-background outline-none capitalize"
                 >
                   {['professional', 'conversational', 'authoritative', 'persuasive'].map(t => (
                     <option key={t} value={t}>{t}</option>
                   ))}
                 </select>
 
-                <div className="flex items-center gap-1.5 px-2">
-                  {row.status === 'processing' ? (
-                    <span className="text-yellow-600 flex items-center gap-1 font-medium">
-                      <Loader2 size={12} className="animate-spin" /> Running
-                    </span>
-                  ) : row.status === 'completed' ? (
-                    <span className="text-green-600 flex items-center gap-1 font-medium">
-                      <CheckCircle2 size={12} /> Done
-                    </span>
-                  ) : row.status === 'failed' ? (
-                    <span className="text-destructive flex items-center gap-1 font-medium" title={row.error}>
-                      <AlertCircle size={12} /> Failed
-                    </span>
-                  ) : (
-                    <span className="text-muted-foreground flex items-center gap-1">
-                      <Clock size={12} /> Ready
-                    </span>
-                  )}
-                </div>
+                <div className="flex items-center justify-between sm:contents pt-1 sm:pt-0">
+                  <div className="flex items-center gap-1.5 px-1 sm:px-2">
+                    {row.status === 'processing' ? (
+                      <span className="text-yellow-600 flex items-center gap-1 font-medium">
+                        <Loader2 size={12} className="animate-spin" /> Running
+                      </span>
+                    ) : row.status === 'completed' ? (
+                      <span className="text-green-600 flex items-center gap-1 font-medium">
+                        <CheckCircle2 size={12} /> Done
+                      </span>
+                    ) : row.status === 'failed' ? (
+                      <span className="text-destructive flex items-center gap-1 font-medium" title={row.error}>
+                        <AlertCircle size={12} /> Failed
+                      </span>
+                    ) : (
+                      <span className="text-muted-foreground flex items-center gap-1">
+                        <Clock size={12} /> Ready
+                      </span>
+                    )}
+                  </div>
 
-                <div className="flex justify-end">
-                  <button
-                    onClick={() => removeRow(row.id)}
-                    disabled={running || rows.length <= 1}
-                    className="h-8 w-8 rounded border border-border flex items-center justify-center text-muted-foreground hover:text-destructive hover:bg-destructive/10 disabled:opacity-30 transition-colors"
-                  >
-                    <Trash2 size={13} />
-                  </button>
+                  <div className="flex justify-end">
+                    <button
+                      onClick={() => removeRow(row.id)}
+                      disabled={running || rows.length <= 1}
+                      aria-label="Remove row"
+                      className="h-8 w-8 rounded border border-border flex items-center justify-center text-muted-foreground hover:text-destructive hover:bg-destructive/10 disabled:opacity-30 transition-colors"
+                    >
+                      <Trash2 size={13} />
+                    </button>
+                  </div>
                 </div>
               </div>
             ))}
